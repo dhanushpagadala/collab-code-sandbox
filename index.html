@@ -1,0 +1,131 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Collab Sandbox</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family: ui-monospace, Menlo, Consolas, monospace; background:#0f1115; color:#e6e6e6; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:#171a21; border-bottom:1px solid #2a2f3a; }
+  header input, header select, header button { background:#1f232c; color:#e6e6e6; border:1px solid #333846; border-radius:6px; padding:6px 10px; }
+  header button { cursor:pointer; }
+  #run { background:#2f6f4f; border-color:#3c8a63; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:1px; background:#2a2f3a; height: calc(100vh - 53px); }
+  textarea { width:100%; height:100%; box-sizing:border-box; background:#0f1115; color:#e6e6e6; border:none; padding:14px; font-size:14px; resize:none; outline:none; }
+  #output { padding:14px; overflow:auto; white-space:pre-wrap; background:#0b0d11; }
+  .tag { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; margin-bottom:8px; }
+  .ok { background:#1f4d33; color:#8be0ab; }
+  .bad { background:#4d1f1f; color:#f0a3a3; }
+  .warn { background:#4d3f1f; color:#f0d3a3; }
+  #presence { margin-left:auto; opacity:.8; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Collab Sandbox</strong>
+  <input id="room" placeholder="room id" value="demo-room">
+  <input id="name" placeholder="your name" value="guest">
+  <select id="language">
+    <option value="python">Python</option>
+    <option value="cpp">C++</option>
+  </select>
+  <button id="join">Join</button>
+  <button id="run" disabled>Run ▶</button>
+  <span id="presence"></span>
+</header>
+<main>
+  <textarea id="editor" spellcheck="false" placeholder="Join a room to start editing together..."></textarea>
+  <div id="output">Output will appear here after you run code.</div>
+</main>
+
+<script>
+let ws = null;
+let revision = 0;
+let suppressEcho = false;
+
+const editor = document.getElementById('editor');
+const output = document.getElementById('output');
+const runBtn = document.getElementById('run');
+const presence = document.getElementById('presence');
+const languageSel = document.getElementById('language');
+
+document.getElementById('join').onclick = () => {
+  const room = document.getElementById('room').value.trim() || 'default';
+  const name = document.getElementById('name').value.trim() || 'guest';
+  if (ws) ws.close();
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/${encodeURIComponent(room)}?name=${encodeURIComponent(name)}`);
+
+  ws.onopen = () => { runBtn.disabled = false; };
+  ws.onclose = () => { runBtn.disabled = true; };
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'init') {
+      revision = msg.revision;
+      languageSel.value = msg.language;
+      suppressEcho = true; editor.value = msg.code; suppressEcho = false;
+      presence.textContent = `${msg.participants} online`;
+    } else if (msg.type === 'edit') {
+      revision = msg.revision;
+      suppressEcho = true;
+      const pos = editor.selectionStart;
+      editor.value = msg.code;
+      editor.selectionStart = editor.selectionEnd = pos; // best-effort cursor preservation
+      suppressEcho = false;
+    } else if (msg.type === 'presence') {
+      presence.textContent = `${msg.participants} online`;
+    } else if (msg.type === 'run_started') {
+      output.innerHTML = `<span class="tag warn">running (${msg.by})...</span>`;
+    } else if (msg.type === 'run_result') {
+      renderResult(msg.by, msg.result);
+    } else if (msg.type === 'run_rejected') {
+      output.innerHTML = `<span class="tag bad">rate limited — slow down</span>`;
+    } else if (msg.type === 'language') {
+      languageSel.value = msg.language;
+    }
+  };
+};
+
+function renderResult(by, r) {
+  if (r.error) {
+    output.innerHTML = `<span class="tag bad">engine error: ${r.error}</span>\n${r.stderr || ''}`;
+    return;
+  }
+  if (!r.compiled) {
+    output.innerHTML = `<span class="tag bad">compile error (${by})</span>\n${escapeHtml(r.compile_stderr)}`;
+    return;
+  }
+  let tag = `<span class="tag ok">exit ${r.exit_code} · ${r.wall_ms}ms (${by})</span>`;
+  if (r.timed_out) tag = `<span class="tag bad">timed out</span>`;
+  else if (r.oom_killed) tag = `<span class="tag bad">out of memory</span>`;
+  else if (r.proc_bombed) tag = `<span class="tag bad">process limit exceeded</span>`;
+  else if (r.exit_code !== 0) tag = `<span class="tag warn">exit ${r.exit_code} · ${r.wall_ms}ms</span>`;
+  output.innerHTML = `${tag}\n${escapeHtml(r.stdout)}${r.stderr ? '\n--- stderr ---\n' + escapeHtml(r.stderr) : ''}`;
+}
+
+function escapeHtml(s) {
+  return (s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+}
+
+let editTimer = null;
+editor.addEventListener('input', () => {
+  if (suppressEcho || !ws || ws.readyState !== 1) return;
+  clearTimeout(editTimer);
+  // debounce so every keystroke doesn't round-trip a full broadcast
+  editTimer = setTimeout(() => {
+    ws.send(JSON.stringify({ type: 'edit', code: editor.value, base_revision: revision }));
+  }, 150);
+});
+
+languageSel.addEventListener('change', () => {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'language', language: languageSel.value }));
+});
+
+runBtn.addEventListener('click', () => {
+  if (!ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'run', language: languageSel.value, stdin: '' }));
+});
+</script>
+</body>
+</html>
